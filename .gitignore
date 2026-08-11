@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 训练产物（大文件不入库）
+output/
+runs/
+
+# 数据（用 prepare_data.py 重新生成，不入库）
+data/annotations/
+data/images/
+
+# macOS
+.DS_Store
+
+# 虚拟环境
+.venv/
+env/

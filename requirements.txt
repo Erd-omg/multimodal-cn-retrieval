@@ -1,0 +1,15 @@
+# =============================================================
+# Chinese-CLIP 中文图文检索系统 依赖
+# 安装：pip install -r requirements.txt
+# 建议 Python 3.10+，NVIDIA GPU 驱动对应 CUDA 版本的 PyTorch
+# =============================================================
+torch>=2.1.0
+transformers>=4.36.0
+datasets>=2.16.0
+Pillow>=10.0.0
+numpy>=1.24.0
+pandas>=2.0.0
+scikit-learn>=1.3.0
+matplotlib>=3.7.0
+gradio>=4.0.0
+tqdm>=4.66.0
