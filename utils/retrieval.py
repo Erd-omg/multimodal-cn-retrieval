@@ -20,7 +20,8 @@ def encode_images(model, processor, image_paths: List[str], device: str,
         batch_paths = image_paths[i:i + batch_size]
         images = [Image.open(p).convert("RGB") for p in batch_paths]
         pixel_values = processor(images=images, return_tensors="pt")["pixel_values"].to(device)
-        feat = model.get_image_features(pixel_values=pixel_values)
+        out = model.get_image_features(pixel_values=pixel_values)
+        feat = out.pooler_output if hasattr(out, 'pooler_output') else out
         feat = feat / feat.norm(dim=-1, keepdim=True)  # L2 归一化，内积=余弦相似度
         embeddings.append(feat.cpu())
     return torch.cat(embeddings, dim=0)
@@ -42,7 +43,8 @@ def encode_texts(model, processor, texts: List[str], device: str,
             max_length=52,  # 与 Chinese-CLIP 训练时一致
         )
         text_inputs = {k: v.to(device) for k, v in text_inputs.items()}
-        feat = model.get_text_features(**text_inputs)
+        out = model.get_text_features(**text_inputs)
+        feat = out.pooler_output if hasattr(out, 'pooler_output') else out
         feat = feat / feat.norm(dim=-1, keepdim=True)
         embeddings.append(feat.cpu())
     return torch.cat(embeddings, dim=0)
@@ -89,3 +91,56 @@ def retrieve_topk(query_emb: torch.Tensor, corpus_emb: torch.Tensor, k: int
     scores = (query_emb @ corpus_emb.t()).squeeze(0)   # (C,)
     topk = torch.topk(scores, k=k)
     return topk.indices.tolist(), topk.values.tolist()
+
+
+# ════════════════════════════════════════════════════════════════════
+# 嵌入空间质量评估（Wang & Isola, ICML 2020）
+# 参考: "Understanding Contrastive Representation Learning through
+#        Alignment and Uniformity on the Hypersphere"
+# ════════════════════════════════════════════════════════════════════
+
+def alignment(emb1: torch.Tensor, emb2: torch.Tensor) -> float:
+    """正样本对的平均 L2 距离平方。
+
+    度量「正样本对在嵌入空间中是否靠近」。值越低 = 对齐越好。
+
+    Args:
+        emb1: (N, D) L2 归一化的嵌入矩阵（如图片嵌入）。
+        emb2: (N, D) L2 归一化的嵌入矩阵（如对应文本嵌入）。
+    Returns:
+        alignment 值（非负浮点数）。
+    """
+    return emb1.sub(emb2).norm(p=2, dim=-1).pow(2).mean().item()
+
+
+def uniformity(emb: torch.Tensor, t: float = 2.0, max_samples: int = 500) -> float:
+    """嵌入在超球面上的均匀性（log avg pairwise Gaussian kernel）。
+
+    度量「所有嵌入是否均匀覆盖超球面」。值越低 = 均匀性越好。
+    如果嵌入塌缩到球面局部区域，uniformity 会显著升高。
+
+    Args:
+        emb: (N, D) L2 归一化的嵌入矩阵。
+        t:   高斯核温度参数（论文默认 2）。
+        max_samples: 参与计算的采样点数（O(n²) 复杂度，超过 500 自动采样）。
+    Returns:
+        uniformity 值（可为负，越低越好）。
+    """
+    n = emb.shape[0]
+    if n < 2:
+        return 0.0
+
+    # 超过 max_samples 时随机采样，避免 O(n²) 计算量爆炸
+    if n > max_samples:
+        indices = torch.randperm(n)[:max_samples]
+        emb = emb[indices]
+        n = emb.shape[0]
+
+    # pairwise L2 距离平方
+    dist2 = (emb.unsqueeze(0) - emb.unsqueeze(1)).norm(p=2, dim=-1).pow(2)
+
+    # 排除对角线（自己和自己的距离）
+    mask = ~torch.eye(n, dtype=torch.bool, device=emb.device)
+    kernel_sum = torch.exp(-t * dist2[mask]).mean()
+
+    return torch.log(kernel_sum).item()

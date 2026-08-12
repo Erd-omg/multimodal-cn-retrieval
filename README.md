@@ -7,7 +7,7 @@
 - **嵌入空间可视化**：t-SNE 观察图文是否对齐。
 
 > 这是为保研科研经历设计的「小而精」项目：**问题定义 → 数据/技术选型 → 实验 → 分析 → 结论**闭环完整。
-> 全流程可在 RTX 30/40 系笔记本 GPU（8~16GB）上 5 天内跑通。
+> 实测 RTX 3050 Laptop（4GB 显存）可完成全流程推理 & 冻结/轻量微调。
 
 ---
 
@@ -17,13 +17,20 @@
 multimodal-cn-retrieval/
 ├── data/
 │   ├── prepare_data.py      # 把原始图文数据统一成 train/val/test CSV
-│   └── README.md            # 数据获取：主路(MUGE) / 备路(Flickr30k-CN/自建)
+│   ├── convert_muge.py      # MUGE 数据集专用：base64 解码 + pair 匹配
+│   └── README.md            # 数据获取说明
 ├── models/
 │   └── clip_wrapper.py      # 加载预训练/微调后的 Chinese-CLIP
 ├── utils/
 │   ├── dataset.py           # 图片-文本 Dataset + Collator
 │   ├── retrieval.py         # 嵌入计算、Recall@k、MRR、top-k 检索
+│   │                        #   + alignment() / uniformity() 空间质量
 │   └── visualize.py         # t-SNE 可视化
+├── analysis/
+│   ├── embedding_quality.py # Alignment & Uniformity 四模型对比（含 LoRA）
+│   ├── error_analysis.py    # 检索难度分层 + 错误模式归类
+│   ├── text_augment_exp.py  # 短文本 PRF 增强实验（基线）
+│   └── llm_text_augment.py  # LLM 语义级短文本扩充（DeepSeek）
 ├── train.py                 # 对比学习微调（InfoNCE）
 ├── eval.py                  # 检索指标评估
 ├── app.py                   # Gradio 演示系统（3 个 Tab）
@@ -36,15 +43,15 @@ multimodal-cn-retrieval/
 
 ## 一、环境安装
 
-建议 **Python 3.10+**，先装好 NVIDIA GPU 驱动 + CUDA 对应的 PyTorch。
+**Python 3.10+**，NVIDIA GPU 驱动 + CUDA（RTX 30/40 系均可）。
 
 ```bash
 # 创建环境
 conda create -n clip python=3.10 -y
 conda activate clip
 
-# 安装 PyTorch（先按 https://pytorch.org 选 CUDA 版本，如 cu121）
-pip install torch --index-url https://download.pytorch.org/whl/cu121
+# 安装 PyTorch（CUDA 12.4，向前兼容 13.x 驱动）
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 
 # 安装其它依赖
 pip install -r requirements.txt
@@ -56,99 +63,203 @@ python -c "import torch; print('CUDA:', torch.cuda.is_available(), torch.cuda.ge
 ```
 
 > 首次运行会自动从 HuggingFace 下载 Chinese-CLIP 预训练权重（约 1GB）。
-> 国内网络慢的话，可在 HuggingFace 官网配好镜像环境变量 `HF_ENDPOINT=https://hf-mirror.com` 后重试。
+> 国内网络慢时：`export HF_ENDPOINT=https://hf-mirror.com`
 
 ---
 
 ## 二、数据准备
 
-详细说明见 [data/README.md](data/README.md)。一句话流程：
+### 主路：MUGE 电商图文数据集
+
+1. 注册 [天池](https://tianchi.aliyun.com/muge)，下载 MUGE 检索数据集
+2. 将 TSV/JSONL 文件放到 `data/muge_raw/` 下
+3. 运行转换脚本（解码 base64 图片 + 生成标准 CSV）：
 
 ```bash
-# 例：MUGE 电商图文（主路，取 6000 对）
-python data/prepare_data.py --input /path/to/muge_train.tsv \
-        --images_dir /path/to/muge_images --limit 6000 \
-        --output_dir data/annotations
+python data/convert_muge.py \
+    --raw_dir data/muge_raw \
+    --output_dir data/annotations \
+    --images_dir data/muge_images \
+    --limit 6000
 ```
 
-生成：`data/annotations/train.csv / val.csv / test.csv`（两列 `image_path,text`）。
+生成：`data/annotations/train.csv / val.csv / test.csv`（两列 `image_path,text`），
+图片解码到 `data/muge_images/`。
+
+### 备路：自建数据 / Flickr30k-CN
+
+```bash
+python data/prepare_data.py --input my_data.tsv --output_dir data/annotations --limit 3000
+```
 
 ---
 
-## 三、快速开始（对应 5 天计划）
+## 三、快速开始
 
-### 第 1 步：零样本基线（D1 验收）
+### 第 1 步：零样本基线
 ```bash
+export HF_ENDPOINT=https://hf-mirror.com
 python eval.py --csv data/annotations/test.csv
 ```
-应输出两个方向的 Recall@1/5/10 与 MRR。**把这个结果记为基线**，用于后续对比。
+输出图→文 / 文→图两个方向的 Recall@1/5/10 与 MRR。
 
-### 第 2 步：微调（D3 验收）
+### 第 2 步：微调
 ```bash
-# 12~16GB 显存
+# LoRA 参数高效微调（推荐：4GB 显存，仅 1.18M 可训参数）
 python train.py --train_csv data/annotations/train.csv \
-        --val_csv data/annotations/val.csv \
-        --output_dir output/finetuned
+    --val_csv data/annotations/val.csv \
+    --output_dir output/lora \
+    --lora --batch_size 4 --epochs 1
 
-# 8GB 显存：冻结图像塔，只微调文本塔
+# 4GB 显存：冻结图像塔
 python train.py --train_csv data/annotations/train.csv \
-        --val_csv data/annotations/val.csv \
-        --output_dir output/finetuned_freeze \
-        --freeze vision --batch_size 16
+    --val_csv data/annotations/val.csv \
+    --output_dir output/finetuned \
+    --freeze vision --batch_size 4 --epochs 1
+
+# 12GB+ 显存：全量微调
+python train.py --train_csv data/annotations/train.csv \
+    --val_csv data/annotations/val.csv \
+    --output_dir output/finetuned
 ```
 
-### 第 3 步：微调后评估（对比实验）
+### 第 3 步：微调后评估
 ```bash
 python eval.py --csv data/annotations/test.csv --checkpoint output/finetuned
 ```
-把结果和基线填进下方**实验对比表**。
 
-### 第 4 步：启动演示系统（D4 验收）
+### 第 4 步：启动演示系统
 ```bash
-python app.py --csv data/annotations/test.csv --checkpoint output/finetuned
+python app.py --csv data/annotations/test.csv
 ```
-浏览器打开 http://127.0.0.1:7860 ，上传图片 / 输入中文，即可交互检索。
+浏览器打开 http://127.0.0.1:7860
 
-> 想一键跑完 1~3 步：`bash run.sh data/annotations`
+### 第 5 步（可选）：一键流程
+```bash
+bash run.sh data/annotations
+```
 
 ---
 
-## 四、实验对比表（面试/报告用）
+## 四、实验对比表
+
+**实验配置**：MUGE 电商图文 6000 对（train 4800 / val 600 / test 600），GPU RTX 3050 4GB。
 
 | 模型 | 图→文 R@1 | 图→文 R@5 | 图→文 R@10 | 文→图 R@1 | 文→图 R@5 | 文→图 R@10 |
 |------|-----------|-----------|------------|-----------|-----------|------------|
-| 零样本（预训练 Chinese-CLIP） | ？ | ？ | ？ | ？ | ？ | ？ |
-| 微调（全量，2 epoch） | ？ | ？ | ？ | ？ | ？ | ？ |
-| 微调（冻结图像塔） | ？ | ？ | ？ | ？ | ？ | ？ |
+| 零样本（预训练 Chinese-CLIP） | 0.5917 | 0.8133 | 0.8717 | 0.5817 | 0.8217 | 0.8817 |
+| 微调（冻结图像塔，bs=4） | 0.5867 | **0.8250** | **0.8817** | 0.5667 | **0.8300** | 0.8783 |
+| 微调（全量，bs=2） | 0.4033 | 0.7200 | 0.8100 | 0.4167 | 0.7300 | 0.8183 |
+| **微调（LoRA r=16，bs=4）** | **0.6150** ✨ | 0.8233 | 0.8800 | **0.6033** ✨ | 0.8150 | **0.8867** |
 
-预期结论：微调后指标明显提升，且**图→文方向**提升往往更大——
-因为通用预训练模型对「电商/中文」域是外行，微调是**领域适应**（domain adaptation）。
+### 结论与分析
+
+**核心发现：LoRA 是唯一超越零样本的方案。**
+
+1. **Chinese-CLIP 零样本能力很强**（R@1≈59%）：预训练 3.4 亿中文图文对已覆盖电商域，说明预训练阶段的领域覆盖远比小规模下游微调重要。
+
+2. **冻结图塔微调效果持平**：仅更新文本塔 102M 参数，领域适应幅度有限——文本描述本身已是自然语言，无需大量适配。
+
+3. **全量微调灾难性遗忘**：batch_size=2 时 InfoNCE 每步仅 1 个负样本 + 188M 参数同时更新 → 梯度噪声主导，破坏了预训练权重的嵌入结构。A&U 诊断为"语义稀释"（Alignment 恶化 + Uniformity 虚假改善）。
+
+4. **LoRA 逆转**：仅更新 1.18M 参数（0.63%），R@1 达 61.50%（+2.3pp）。核心 insight：**小 batch 下的问题不是 batch 太小——是参数太多。** 低秩约束（r=16）抑制梯度噪声，Alignment 反而改善（1.096 < 零样本 1.109），证明参数数量是 InfoNCE 小 batch 敏感性的关键变量。
+
+> 面试讨论见本文「面试防御指南」章节。
+
+### 深入分析：嵌入空间质量诊断
+
+除基础检索指标外，项目提供四个深度分析脚本：
+
+```bash
+# Alignment & Uniformity 四模型对比（Wang & Isola, ICML 2020）
+python analysis/embedding_quality.py \
+    --csv data/annotations/test.csv \
+    --checkpoint_frozen output/finetuned \
+    --checkpoint_full output/finetuned_full \
+    --checkpoint_lora output/lora
+
+# 检索错误分层分析（难度分布 / 文本长度影响 / 错误归类）
+python analysis/error_analysis.py \
+    --csv data/annotations/test.csv
+
+# 短文本语义增强实验（Pseudo-Relevance Feedback）
+python analysis/text_augment_exp.py \
+    --csv data/annotations/test.csv
+
+# 负样本信息量分析（正/负相似度分布 + 直方图）
+python analysis/negative_info_analysis.py \
+    --csv data/annotations/test.csv
+
+# LLM 语义级短文本扩充（DeepSeek-chat, 7-shot）
+export DEEPSEEK_API_KEY="sk-xxx"
+python analysis/llm_text_augment.py \
+    --csv data/annotations/test.csv
+```
+
+**核心发现**：
+
+1. **语义稀释 (A&U分析)**：全量微调 bs=2 的失效不是传统"表示塌缩"——Uniformity 反而改善，Alignment 恶化。
+
+| 模型 | Alignment ↓ | Uniformity ↓ | 解读 |
+|------|------------|-------------|------|
+| 零样本 | 1.1094 | -1.6719 | 基线 |
+| 冻结 bs=4 | 1.1586 | -2.1928 | 接近零样本 |
+| 全量 bs=2 | 1.1849 | **-2.5411** | Uniformity 改善但 Alignment 恶化 → **语义稀释** |
+| **LoRA bs=4** | **1.0960** ✨ | -1.8315 | Alignment 改善！低秩约束保护预训练结构 |
+
+2. **负样本信息量不足**：零样本下正/负相似度差距仅 1.47×，74.6% 的负样本超过正样本最低相似度——自然分布包含大量 hard negatives，但小 batch 随机采样选不到。
+
+| 指标 | 零样本 | 全量 bs=2 |
+|------|--------|-----------|
+| 正样本平均相似度 | 0.4453 | 0.4075 |
+| 负样本平均相似度 | 0.3031 | 0.1666 |
+| 正/负差距 | **1.47×** | 2.45× |
+
+3. **文本长度显著影响**：短文本 (≤5字) R@1=48.8% vs 长文本 (>10字) R@1=70.8% — 差距 22pp。两阶段扩充实验：PRF（2-gram 拼接）退化至 45.1%（-7.4pp），LLM 语义改写（DeepSeek-chat, 7-shot）逆转至 **60.5%（+8.0pp）**——验证了"dense encoder 需语篇级扩充"的假设，与 PRF 对比净差 15.4pp。
+
+4. **错误模式**：71.4% 检索错误是"完全语义丢失"（非近似混淆），模型存在明确电商域盲区。
+
+5. **LLM 语义扩充**：用 DeepSeek-chat 做 7-shot 语篇级改写（KMeans 品类锚定 + 保守验证），短文本 R@1 从 52.5% → 60.5%（+8.0pp），全局 R@1 从 58.2% → 60.3%（+2.2pp）。与 PRF 对比：LLM 正向 +8.0pp vs PRF 负向 -7.4pp，净差 15.4pp。核心洞察：dense encoder 的 self-attention 将 token 纠缠编码——碎片拼接是噪声，语篇扩充才是信号。
+
+详见 [docs/report.md §4](docs/report.md#四分析与讨论)。
 
 ---
 
-## 五、科研报告要点（怎么讲）
+## 五、面试准备（保研用）
 
-1. **问题定义**：中文图文跨模态检索（电商场景），难点是中文语义与图像对齐、通用模型对电商域适应差。
-2. **方法**：对比学习双塔（InfoNCE），图像塔编码图片、文本塔编码中文，对称交叉熵拉近正样本对。
-3. **实验**：零样本 vs 微调的 Recall@1/5/10 对比；加冻结塔消融；分图→文/文→图两个方向报告。
-4. **分析**：提升主要来自领域适应；t-SNE 展示图文嵌入相互靠近。
-5. **结论/展望**：扩展到更大中文数据、更多模态（视频/音频）、大规模 FAISS 检索。
+> **完整的面试讲稿、FAQ（16 题含逐层追问）、PPT 大纲、白板代码题等，已迁移至**：[docs/interview_guide.md](docs/interview_guide.md)
+
+速查索引：
+
+| 你在找什么 | 跳转到 |
+|-----------|--------|
+| 5 分钟项目叙述结构 | [§7.1](docs/interview_guide.md#71-项目叙述结构5-分钟版) |
+| "为什么微调没提升" 标准回答 | [§7.2](docs/interview_guide.md#72-为什么微调没提升的标准回答升级版) |
+| 保研老师常见追问（16 题） | [§7.3](docs/interview_guide.md#73-保研老师常见追问16-题) |
+| 白板代码题（InfoNCE / Recall@k） | [§7.4](docs/interview_guide.md#74-面试时可能的现场代码追问) |
+| PPT 展示大纲（4 页） | [§8](docs/interview_guide.md#八ppt-展示大纲) |
+| 科研报告（完整版） | [docs/report.md](docs/report.md) |
+| Demo 录屏脚本 | [docs/demo_script.md](docs/demo_script.md) |
 
 ---
 
 ## 六、常见问题
 
-- **显存不够（8GB）**：加 `--freeze vision --batch_size 16 --epochs 1`；eval/app 无此问题。
-- **文本乱码 / 输入不了中文**：Gradio 文本框直接输入中文即可，注意终端编码 UTF-8。
-- **模型下载失败**：配置 HuggingFace 国内镜像 `export HF_ENDPOINT=https://hf-mirror.com`。
-- **CPU 也能跑**：eval/app 会退化为 CPU（慢但能跑）；训练强烈建议 GPU。
-- **数据是英文的？** 本项目针对中文；若只有英文数据，可换英文 CLIP（模型 ID 换成 `openai/clip-vit-base-patch32`）。
+- **显存不够（4GB）**：eval/app 无问题；train 推荐 `--lora --batch_size 4 --epochs 1`（1.18M 参数量，效果最优）；冻结微调 `--freeze vision --batch_size 4` 也可；全量微调不建议在 4GB 上做
+- **微调为什么不提升**：全量微调 bs=2 导致"语义稀释"（A&U 背离），LoRA 以 0.63% 参数成功逆转（+2.3pp）← 核心面试亮点
+- **文本乱码 / 输入不了中文**：Gradio 文本框直接输入中文即可
+- **模型下载失败**：配置 HuggingFace 国内镜像 `export HF_ENDPOINT=https://hf-mirror.com`
+- **Windows 路径问题**：Gradio 图片路径自动转换，无需担心
 
 ---
 
 ## 七、下一步可做的改进（面试加分）
 
-- 用 **FAISS** 建索引，把检索规模做到十万级并报告检索耗时。
-- 加**中文分词/停用词**清洗，或对描述做同义改写数据增强。
-- 对比 **ViT-B/16 vs ViT-B/32** 的精度/速度权衡。
-- 加一个 **多模态推荐** 模块（检索 + 相似商品推荐）。
+- ~~短文本语义增强~~ ✅ 已完成：LLM 改写将短文本 R@1 从 52.5% 提升至 60.5%（+8.0pp）
+- ~~LoRA 参数高效微调~~ ✅ 已完成：r=16 仅 1.18M 参数（0.63%），R@1 61.5%（+2.3pp），唯一超越零样本。验证了"参数减少缓解 batch 敏感性"假设
+- **LoRA rank 消融**：对比 r=4/8/16/32/64，建立"参数量-A&U-R@1"响应曲线
+- **LoRA + MoCo 混合架构**：低秩约束抑制梯度噪声 + 动量队列提供负样本，两条正交路径叠加
+- 用 **FAISS** 建索引，把检索规模做到十万级并报告检索耗时
+- **硬负样本挖掘**（Hard Negative Mining）：错误分析显示 71.4% 是语义完全丢失，说明随机负样本信息量不足——主动找难例，与 LoRA 形成正交改进
+- 对比 **ViT-B/16 vs ViT-B/32** 的精度/速度 Pareto 前沿
+- 加一个**多模态推荐**模块（检索 + 相似商品推荐）

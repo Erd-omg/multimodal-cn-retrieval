@@ -56,10 +56,11 @@ def main():
         inputs = processor(images=image_pil.convert("RGB"), return_tensors="pt")
         pixel_values = inputs["pixel_values"].to(device)
         with torch.no_grad():
-            feat = model.get_image_features(pixel_values=pixel_values)
+            out = model.get_image_features(pixel_values=pixel_values)
+            feat = out.pooler_output if hasattr(out, 'pooler_output') else out
             feat = feat / feat.norm(dim=-1, keepdim=True)
         idx, scores = retrieve_topk(feat.cpu(), text_emb, k=topk)
-        return [(texts[i], round(float(s), 4)) for i in idx]
+        return [(texts[i], round(float(score), 4)) for i, score in zip(idx, scores)]
 
     def t2i_search(text: str, topk: int):
         """输入中文描述 -> 返回 Top-k 相关图片。"""
@@ -71,10 +72,11 @@ def main():
         )
         text_inputs = {k: v.to(device) for k, v in text_inputs.items()}
         with torch.no_grad():
-            feat = model.get_text_features(**text_inputs)
+            out = model.get_text_features(**text_inputs)
+            feat = out.pooler_output if hasattr(out, 'pooler_output') else out
             feat = feat / feat.norm(dim=-1, keepdim=True)
         idx, scores = retrieve_topk(feat.cpu(), image_emb, k=topk)
-        return [(image_paths[i], f"相似度 {float(scores[i]):.4f}") for i in idx]
+        return [(image_paths[i], f"相似度 {float(score):.4f}") for i, score in zip(idx, scores)]
 
     def tsne_tab(sample: int):
         """生成图文嵌入的 t-SNE 可视化图。"""

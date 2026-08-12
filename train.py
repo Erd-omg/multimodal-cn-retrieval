@@ -15,9 +15,16 @@
                     --output_dir output/finetuned_freeze \
                     --freeze vision --batch_size 16
 
+    # LoRA 参数高效微调（双塔同时加低秩适配器，~1M 可训参数）
+    python train.py --train_csv data/annotations/train.csv \
+                    --val_csv data/annotations/val.csv \
+                    --output_dir output/lora \
+                    --lora --batch_size 4 --epochs 1
+
 训练完成后，模型和 processor 一起保存在 --output_dir，可直接给 eval.py / app.py 用。
 """
 import argparse
+import types
 
 import torch
 from transformers import (
@@ -29,6 +36,12 @@ from transformers import (
 
 from utils.dataset import ImageTextPairDataset, make_collator
 
+# LoRA target modules — verified against ChineseCLIP ViT-B/16 + RoBERTa-wwm-Base
+# ViT uses:  self_attn.q_proj / self_attn.v_proj
+# BERT uses: attention.self.query / attention.self.value
+# PEFT does substring matching, so short leaf names are sufficient and unique.
+LORA_TARGET_MODULES = ["q_proj", "v_proj", "query", "value"]
+
 
 class CLIPTrainer(Trainer):
     """训练损失 = ChineseCLIP 自带的对比学习损失（InfoNCE，return_loss=True）。
@@ -38,8 +51,11 @@ class CLIPTrainer(Trainer):
     在向量空间里互相靠近、负样本对互相远离。
     """
 
-    def compute_loss(self, model, inputs, return_outputs=False):
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None, **kwargs):
         # return_loss=True 会让模型内部计算对称 InfoNCE 损失并放在 outputs.loss
+        # 修复 PEFT + transformers 5.x 兼容性：inputs_embeds 会通过 **kwargs
+        # 传播到 ChineseCLIPVisionEncoder，和显式传入的 inputs_embeds 冲突
+        inputs = {k: v for k, v in inputs.items() if k != "inputs_embeds"}
         outputs = model(**inputs, return_loss=True)
         loss = outputs.loss
         return (loss, outputs) if return_outputs else loss
@@ -58,15 +74,60 @@ def main():
     parser.add_argument("--no_fp16", action="store_true", help="关闭混合精度（默认开启，省显存）")
     parser.add_argument("--freeze", choices=["none", "vision", "text"], default="none",
                         help="冻结图像塔/文本塔：8GB 显存或数据少时推荐 --freeze vision")
+    parser.add_argument("--lora", action="store_true",
+                        help="使用 LoRA 参数高效微调（双塔同时加低秩适配器，~1M 可训参数）。"
+                             "与 --freeze 互斥。")
+    parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank（默认 16）")
+    parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha（默认 32）")
+    parser.add_argument("--lora_dropout", type=float, default=0.1, help="LoRA dropout（默认 0.1）")
     args = parser.parse_args()
+
+    if args.lora and args.freeze != "none":
+        parser.error("--lora 和 --freeze 互斥。LoRA 同时适配两个塔，无需额外冻结。")
 
     # ---------- 1. 模型与处理器 ----------
     print(">> 加载预训练模型:", args.model_id)
     model = ChineseCLIPModel.from_pretrained(args.model_id)
     processor = ChineseCLIPProcessor.from_pretrained(args.model_id)
 
-    # ---------- 2. 冻结指定塔（可选） ----------
-    if args.freeze == "vision":
+    # ---------- 2. LoRA 适配 / 冻结指定塔 ----------
+    if args.lora:
+        from peft import LoraConfig, get_peft_model, TaskType
+
+        lora_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            target_modules=LORA_TARGET_MODULES,
+            lora_dropout=args.lora_dropout,
+            bias="none",
+            task_type=TaskType.FEATURE_EXTRACTION,
+        )
+        model = get_peft_model(model, lora_config)
+        model.print_trainable_parameters()
+
+        # ---- 修复 transformers 5.x + PEFT 兼容性 ----
+        # ChineseCLIPModel.forward() 把 **kwargs 原样传给 get_image_features()
+        # → vision_model() → encoder(inputs_embeds=hidden_states, **kwargs)。
+        # transformers 5.x 的 TransformersKwargs 总是包含 inputs_embeds 字段，
+        # 和显式传入的 inputs_embeds 冲突。这里对 vision_model 做 monkey-patch，
+        # 在 encoder 调用前从 kwargs 中移除 inputs_embeds。
+        _original_forward = model.base_model.model.vision_model.forward
+
+        def _patched_forward(self, pixel_values=None, interpolate_pos_encoding=False,
+                             **kwargs):
+            kwargs.pop("inputs_embeds", None)
+            return _original_forward(
+                pixel_values=pixel_values,
+                interpolate_pos_encoding=interpolate_pos_encoding,
+                **kwargs,
+            )
+
+        model.base_model.model.vision_model.forward = types.MethodType(
+            _patched_forward, model.base_model.model.vision_model
+        )
+
+        print(">> 已应用 LoRA：双塔 attention Q/V 投影各加低秩适配器")
+    elif args.freeze == "vision":
         for p in model.vision_model.parameters():
             p.requires_grad_(False)
         print(">> 已冻结图像塔，只微调文本塔")
@@ -92,12 +153,10 @@ def main():
         save_strategy="epoch",
         eval_strategy="epoch",
         logging_steps=50,
-        load_best_model_at_end=True,      # 结束后自动加载验证损失最小的权重
-        metric_for_best_model="eval_loss",
-        warmup_ratio=0.05,
+        warmup_steps=100,
         weight_decay=0.05,
         remove_unused_columns=False,      # 保留 image/text 列，collator 需要用到
-        report_to=None,
+        report_to=[],
     )
 
     trainer = CLIPTrainer(
