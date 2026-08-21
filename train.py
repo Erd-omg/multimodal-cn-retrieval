@@ -71,7 +71,10 @@ def main():
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-5, help="学习率")
     parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=42, help="随机种子（复现实验用）")
     parser.add_argument("--no_fp16", action="store_true", help="关闭混合精度（默认开启，省显存）")
+    parser.add_argument("--gradient_checkpointing", action="store_true",
+                        help="梯度检查点：省激活显存（全量 bs=64 OOM 时用）")
     parser.add_argument("--freeze", choices=["none", "vision", "text"], default="none",
                         help="冻结图像塔/文本塔：8GB 显存或数据少时推荐 --freeze vision")
     parser.add_argument("--lora", action="store_true",
@@ -106,24 +109,19 @@ def main():
         model.print_trainable_parameters()
 
         # ---- 修复 transformers 5.x + PEFT 兼容性 ----
-        # ChineseCLIPModel.forward() 把 **kwargs 原样传给 get_image_features()
-        # → vision_model() → encoder(inputs_embeds=hidden_states, **kwargs)。
-        # transformers 5.x 的 TransformersKwargs 总是包含 inputs_embeds 字段，
-        # 和显式传入的 inputs_embeds 冲突。这里对 vision_model 做 monkey-patch，
-        # 在 encoder 调用前从 kwargs 中移除 inputs_embeds。
-        _original_forward = model.base_model.model.vision_model.forward
+        # 新版 transformers 会在模型输入里塞入 inputs_embeds，而
+        # ChineseCLIPModel.forward() 的签名不接收该字段，直接抛
+        # "got an unexpected keyword argument 'inputs_embeds'"。
+        # 这里对 PEFT 底层的 ChineseCLIPModel.forward 做包装，调用前剥离
+        # inputs_embeds，从根源上避免它继续向下传播到 vision/text encoder。
+        _original_forward = model.base_model.model.forward
 
-        def _patched_forward(self, pixel_values=None, interpolate_pos_encoding=False,
-                             **kwargs):
+        def _patched_forward(self, *args, **kwargs):
             kwargs.pop("inputs_embeds", None)
-            return _original_forward(
-                pixel_values=pixel_values,
-                interpolate_pos_encoding=interpolate_pos_encoding,
-                **kwargs,
-            )
+            return _original_forward(*args, **kwargs)
 
-        model.base_model.model.vision_model.forward = types.MethodType(
-            _patched_forward, model.base_model.model.vision_model
+        model.base_model.model.forward = types.MethodType(
+            _patched_forward, model.base_model.model
         )
 
         print(">> 已应用 LoRA：双塔 attention Q/V 投影各加低秩适配器")
@@ -149,7 +147,9 @@ def main():
         per_device_eval_batch_size=args.batch_size,
         learning_rate=args.lr,
         num_train_epochs=args.epochs,
+        seed=args.seed,
         fp16=(not args.no_fp16) and torch.cuda.is_available(),
+        gradient_checkpointing=args.gradient_checkpointing,
         save_strategy="epoch",
         eval_strategy="epoch",
         logging_steps=50,

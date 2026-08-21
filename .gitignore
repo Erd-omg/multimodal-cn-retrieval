@@ -13,6 +13,9 @@ data/images/
 data/muge_raw/
 data/muge_images/
 
+# 云端上传压缩包（内含数据集与图片，不入库）
+cloud_upload.zip
+
 # macOS
 .DS_Store
 
