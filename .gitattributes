@@ -1,0 +1,4 @@
+# 换行符：仓库统一存 LF。Windows 下 core.autocrlf=true 会把 .sh/.py 检出成 CRLF，
+# 上传云端后 bash 报 "invalid option name: pipefail"。这里强制 .sh/.py 始终 LF。
+*.sh text eol=lf
+*.py text eol=lf
