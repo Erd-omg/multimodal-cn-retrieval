@@ -58,6 +58,7 @@ def recall_at_k(sim_matrix: torch.Tensor, k_list=(1, 5, 10)) -> dict:
                     （即查询与库一一对应）
     Returns:
         {"R@1": .., "R@5": .., "R@10": .., "MRR": ..}
+        MRR 采用业界标准口径：每个查询 1/rank 的均值，未命中 top-k_max 的查询记 0。
     """
     sim = sim_matrix.numpy()
     q = sim.shape[0]
@@ -73,11 +74,13 @@ def recall_at_k(sim_matrix: torch.Tensor, k_list=(1, 5, 10)) -> dict:
         hit = (order[:, :k] == gt).any(axis=1).sum()
         result[f"R@{k}"] = hit / q
 
-    # MRR = 每个查询 1/rank 的均值（只统计命中的查询）
-    matched = np.arange(q)[:, None] == order
-    ranks = np.argmax(matched, axis=1) + 1        # 正样本所在位置（1 起）
-    hit_mask = matched.any(axis=1)
-    result["MRR"] = (1.0 / ranks[hit_mask]).sum() / q if q > 0 else 0.0
+    # MRR = 每个查询 1/rank 的均值（按总查询数 q 求均值，未命中记 0）。
+    # rank 只在前 k_max 名内寻找，超过 k_max 一律视为未命中（1/rank = 0）。
+    matched = np.arange(q)[:, None] == order      # (q, k_max) 布尔矩阵
+    hit = matched.any(axis=1)                     # 每个查询是否在 top-k_max 内命中
+    ranks = np.full(q, np.inf, dtype=np.float64)  # 未命中默认 inf → 1/rank = 0
+    ranks[hit] = np.argmax(matched[hit], axis=1) + 1  # 命中位置（1 起）
+    result["MRR"] = float((1.0 / ranks).mean()) if q > 0 else 0.0
     return result
 
 
@@ -113,7 +116,8 @@ def alignment(emb1: torch.Tensor, emb2: torch.Tensor) -> float:
     return emb1.sub(emb2).norm(p=2, dim=-1).pow(2).mean().item()
 
 
-def uniformity(emb: torch.Tensor, t: float = 2.0, max_samples: int = 500) -> float:
+def uniformity(emb: torch.Tensor, t: float = 2.0, max_samples: int = 500,
+               seed: int = 42) -> float:
     """嵌入在超球面上的均匀性（log avg pairwise Gaussian kernel）。
 
     度量「所有嵌入是否均匀覆盖超球面」。值越低 = 均匀性越好。
@@ -123,6 +127,7 @@ def uniformity(emb: torch.Tensor, t: float = 2.0, max_samples: int = 500) -> flo
         emb: (N, D) L2 归一化的嵌入矩阵。
         t:   高斯核温度参数（论文默认 2）。
         max_samples: 参与计算的采样点数（O(n²) 复杂度，超过 500 自动采样）。
+        seed: 采样随机种子（默认 42），保证结果可复现。
     Returns:
         uniformity 值（可为负，越低越好）。
     """
@@ -131,8 +136,10 @@ def uniformity(emb: torch.Tensor, t: float = 2.0, max_samples: int = 500) -> flo
         return 0.0
 
     # 超过 max_samples 时随机采样，避免 O(n²) 计算量爆炸
+    # 用独立 generator + 固定 seed，避免污染全局随机状态、保证复现
     if n > max_samples:
-        indices = torch.randperm(n)[:max_samples]
+        gen = torch.Generator(device=emb.device).manual_seed(seed)
+        indices = torch.randperm(n, generator=gen, device=emb.device)[:max_samples]
         emb = emb[indices]
         n = emb.shape[0]
 

@@ -24,6 +24,7 @@
 训练完成后，模型和 processor 一起保存在 --output_dir，可直接给 eval.py / app.py 用。
 """
 import argparse
+import math
 import types
 
 import torch
@@ -141,6 +142,12 @@ def main():
     print(f">> 训练集 {len(train_ds)} 对，验证集 {len(val_ds)} 对")
 
     # ---------- 4. 训练参数 ----------
+    # 按总 step 的 10% 预热（下限 1 步）：小 batch 时每 epoch 步数少，
+    # 若固定 warmup_steps=100（如 bs=64 每 epoch 仅 75 步）会超过总步数，
+    # 导致学习率永远到不了目标值。
+    total_steps = math.ceil(len(train_ds) / args.batch_size) * args.epochs
+    warmup_steps = max(1, total_steps // 10)
+
     training_args = TrainingArguments(
         output_dir=args.output_dir,
         per_device_train_batch_size=args.batch_size,
@@ -153,7 +160,7 @@ def main():
         save_strategy="epoch",
         eval_strategy="epoch",
         logging_steps=50,
-        warmup_steps=100,
+        warmup_steps=warmup_steps,
         weight_decay=0.05,
         remove_unused_columns=False,      # 保留 image/text 列，collator 需要用到
         report_to=[],
